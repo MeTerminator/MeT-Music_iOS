@@ -35,10 +35,22 @@ final class AudioDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         from url: URL,
         onProgress: @escaping @Sendable (Int64, Int64) -> Void
     ) async throws -> DownloadedAudioFile {
-        try await withCheckedThrowingContinuation { continuation in
-            let task = session.downloadTask(with: url)
-            lock.withLock { requests[task.taskIdentifier] = .init(onProgress: onProgress, continuation: continuation) }
-            task.resume()
+        let task = session.downloadTask(with: url)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let registered = lock.withLock {
+                    guard !Task.isCancelled else { return false }
+                    requests[task.taskIdentifier] = .init(onProgress: onProgress, continuation: continuation)
+                    return true
+                }
+                if registered {
+                    task.resume()
+                } else {
+                    continuation.resume(throwing: CancellationError())
+                }
+            }
+        } onCancel: {
+            task.cancel()
         }
     }
 
@@ -64,7 +76,11 @@ final class AudioDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         let response = downloadTask.response
         do {
             try FileManager.default.moveItem(at: location, to: destination)
-            takeRequest(for: downloadTask)?.continuation.resume(returning: .init(
+            guard let request = takeRequest(for: downloadTask) else {
+                try? FileManager.default.removeItem(at: destination)
+                return
+            }
+            request.continuation.resume(returning: .init(
                 url: destination,
                 statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0,
                 mimeType: response?.mimeType,

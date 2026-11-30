@@ -144,6 +144,7 @@ struct SettingsView: View {
           }
         }
       }
+      if shows(.playback) { localLibrarySection }
       if shows(.lyrics) {
         Section("歌词") {
           Toggle(
@@ -196,6 +197,9 @@ struct SettingsView: View {
       }
       if shows(.cache) {
         Section {
+          Toggle("缓存音频文件", isOn: Binding(
+            get: { store.audioCachingEnabled }, set: store.setAudioCachingEnabled
+          ))
           NavigationLink("管理已缓存音频") { CachedAudioView() }
           ForEach(CacheStore.Category.allCases, id: \.self) { category in
             HStack {
@@ -211,7 +215,7 @@ struct SettingsView: View {
         } header: {
           Text("缓存")
         } footer: {
-          Text("所有音质均在无完整缓存时使用串流播放，并在后台缓存。后续播放有完整缓存的歌曲时使用本地缓存。")
+          Text("音频缓存默认关闭。关闭时直接串流并停止预下载，已缓存的音频可手动清理。")
         }
       }
       if shows(.about) {
@@ -228,6 +232,34 @@ struct SettingsView: View {
       .scrollContentBackground(.hidden)
       .background(.quaternary.opacity(0.3))
     #endif
+  }
+
+  private var localLibrarySection: some View {
+    let settings = Binding(get: { store.localLibrarySettings }, set: store.setLocalLibrarySettings)
+    return Section("本地曲库") {
+      Toggle("启用本地曲库", isOn: settings.enabled)
+      TextField("本地曲库 API 地址", text: settings.endpoint,
+                prompt: Text("http://nas.local:8765/api/library/playback"))
+        .autocorrectionDisabled()
+        #if os(iOS)
+        .textInputAutocapitalization(.never)
+        .keyboardType(.URL)
+        #endif
+      if !store.localLibrarySettings.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+         store.localLibrarySettings.endpointURL == nil {
+        Text("请输入包含接口路径的完整 HTTP 或 HTTPS 地址。")
+          .font(.caption).foregroundStyle(.red)
+      }
+      Toggle("优先播放本地音质", isOn: settings.preferLocalQuality)
+      Stepper("请求超时：\(store.localLibrarySettings.timeoutMs) ms",
+              value: settings.timeoutMs, in: LocalLibrarySettings.timeoutRange, step: 100)
+      DisclosureGroup("接入说明") {
+        Text("QQ 音乐或网易云音乐取链后，会以 POST 把请求参数、云端返回的 data 和 code 及 prefer_local_quality 发给曲库。请填写可信服务的地址。")
+        Text(#"命中时返回 {"use_local":true,"url":"/audio/example.flac","quality":{"label":"无损 FLAC","format":"flac"}}。未命中时返回 {"use_local":false}。"#)
+        Text("修改会在下次取链时生效。曲库运行在电脑或 NAS 上时，请填写该设备的局域网地址。")
+      }
+      .font(.subheadline)
+    }
   }
 
   private func categoryTitle(_ category: CacheStore.Category) -> String {

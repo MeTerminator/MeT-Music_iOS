@@ -34,6 +34,9 @@ final class AudioPlayer: ObservableObject {
     private let player = AVPlayer()
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
+    private var failureObserver: NSObjectProtocol?
+    private var onSourceFailure: ((Int64, Bool) -> Void)?
+    private var wantsPlayback = false
     private var statusObservation: NSKeyValueObservation?
     private var generation = 0
     private var pendingSeekRevision: UInt?
@@ -88,15 +91,19 @@ final class AudioPlayer: ObservableObject {
         }
     }
 
-    func play(url: URL, autoPlay: Bool = true, startPositionMs: Int64 = 0) {
-        let request = beginLoad(startPositionMs: startPositionMs)
+    func play(url: URL, autoPlay: Bool = true, startPositionMs: Int64 = 0,
+              onSourceFailure: ((Int64, Bool) -> Void)? = nil) {
+        let request = beginLoad(startPositionMs: startPositionMs, autoPlay: autoPlay)
+        self.onSourceFailure = onSourceFailure
         Task {
-            _ = await performLoad(
+            let loaded = await performLoad(
                 url: url,
                 autoPlay: autoPlay,
                 startPositionMs: startPositionMs,
                 request: request
             )
+            guard !loaded, request == generation else { return }
+            handleSourceFailure()
         }
     }
 
@@ -105,7 +112,7 @@ final class AudioPlayer: ObservableObject {
     /// there — a precise seek — can wait instead of guessing.
     @discardableResult
     func load(url: URL, autoPlay: Bool = false, startPositionMs: Int64 = 0) async -> Bool {
-        let request = beginLoad(startPositionMs: startPositionMs)
+        let request = beginLoad(startPositionMs: startPositionMs, autoPlay: autoPlay)
         return await performLoad(
             url: url,
             autoPlay: autoPlay,
@@ -114,8 +121,10 @@ final class AudioPlayer: ObservableObject {
         )
     }
 
-    private func beginLoad(startPositionMs: Int64) -> Int {
+    private func beginLoad(startPositionMs: Int64, autoPlay: Bool) -> Int {
         generation += 1
+        wantsPlayback = autoPlay
+        onSourceFailure = nil
         playbackDiscontinuityRevision &+= 1
         player.pause()
         statusObservation = nil
@@ -159,7 +168,7 @@ final class AudioPlayer: ObservableObject {
         player.replaceCurrentItem(with: item)
         player.volume = volume
         do {
-            _ = try await item.asset.load(.isPlayable)
+            guard try await item.asset.load(.isPlayable) else { return false }
             let duration = try await item.asset.load(.duration)
             guard request == generation else { return false }
             durationMs = duration.seconds.isFinite ? Int64((duration.seconds * 1_000).rounded()) : 0
@@ -186,6 +195,7 @@ final class AudioPlayer: ObservableObject {
     }
 
     func pause() {
+        wantsPlayback = false
         resumesAfterInterruption = false
         if let filePlayer { filePlayer.pause() } else { player.pause() }
         isPlaying = false
@@ -193,6 +203,7 @@ final class AudioPlayer: ObservableObject {
 
     func resume() {
         guard !isLoading, isReady else { return }
+        wantsPlayback = true
         if let filePlayer {
             filePlayer.play()
             isPlaying = filePlayer.isPlaying
@@ -209,6 +220,8 @@ final class AudioPlayer: ObservableObject {
     }
     func stop() {
         generation += 1
+        onSourceFailure = nil
+        wantsPlayback = false
         playbackDiscontinuityRevision &+= 1
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -371,19 +384,44 @@ final class AudioPlayer: ObservableObject {
 
     private func observe(_ item: AVPlayerItem) {
         statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
-            Task { @MainActor [weak self] in self?.isReady = item.status == .readyToPlay }
+            Task { @MainActor [weak self] in
+                guard let self, self.player.currentItem === item else { return }
+                self.isReady = item.status == .readyToPlay
+                if item.status == .failed, !self.isLoading { self.handleSourceFailure() }
+            }
+        }
+        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
+        failureObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main
+        ) { [weak self] notification in
+            let item = notification.object as? AVPlayerItem
+            Task { @MainActor [weak self] in
+                guard let self, let item, self.player.currentItem === item, !self.isLoading else { return }
+                self.handleSourceFailure()
+            }
         }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
+            forName: AVPlayerItem.didPlayToEndTimeNotification,
             object: item,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] notification in
+            let item = notification.object as? AVPlayerItem
             Task { @MainActor [weak self] in
-                self?.isPlaying = false
-                self?.onPlaybackComplete?()
+                guard let self, let item, self.player.currentItem === item else { return }
+                self.isPlaying = false
+                self.onPlaybackComplete?()
             }
         }
+    }
+
+    private func handleSourceFailure() {
+        guard let callback = onSourceFailure else { return }
+        onSourceFailure = nil
+        player.pause()
+        isReady = false
+        isPlaying = false
+        callback(positionMs, wantsPlayback)
     }
 
     /// Installs the file engine, or returns `nil` when the format is one only

@@ -74,7 +74,13 @@ actor CacheStore {
     private let root: URL
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
-    private var activeDownloads: [String: Task<URL, Error>] = [:]
+    private struct ActiveDownload {
+        var id: UUID
+        var task: Task<URL, Error>
+    }
+
+    private var audioCachingEnabled: Bool
+    private var activeDownloads: [String: ActiveDownload] = [:]
     /// Broadcasts byte progress for every audio download, whether it is a
     /// precache the player is waiting on or a background warm-up.
     nonisolated let downloadProgressUpdates: AsyncStream<AudioDownloadProgress>
@@ -82,7 +88,8 @@ actor CacheStore {
     private var activeCoverDownloads: [String: Task<Data, Error>] = [:]
     private var remoteURLs: [String: RemoteEntry] = [:]
 
-    init() {
+    init(audioCachingEnabled: Bool = false, root: URL? = nil) {
+        self.audioCachingEnabled = audioCachingEnabled
         let (stream, continuation) = AsyncStream.makeStream(
             of: AudioDownloadProgress.self,
             bufferingPolicy: .bufferingNewest(4)
@@ -90,10 +97,9 @@ actor CacheStore {
         downloadProgressUpdates = stream
         downloadProgressContinuation = continuation
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-        root = base.appending(path: "MeTMusic", directoryHint: .isDirectory)
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        self.root = root ?? base.appending(path: "MeTMusic", directoryHint: .isDirectory)
         for category in Category.allCases {
-            try? FileManager.default.createDirectory(at: root.appending(path: category.rawValue, directoryHint: .isDirectory), withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: self.root.appending(path: category.rawValue, directoryHint: .isDirectory), withIntermediateDirectories: true)
         }
     }
 
@@ -110,17 +116,30 @@ actor CacheStore {
         remoteURLs["\(songID)-\(quality)"] = .init(url: url, date: Date())
     }
 
-    /// A song that is already cached always plays from disk: a complete local
+    func setAudioCachingEnabled(_ enabled: Bool) {
+        audioCachingEnabled = enabled
+        if !enabled { cancelAudioDownloads() }
+    }
+
+    private func cancelAudioDownloads() {
+        activeDownloads.values.forEach { $0.task.cancel() }
+        activeDownloads.removeAll()
+    }
+
+    /// When caching is enabled, a song that is already cached always plays from disk: a complete local
     /// file seeks exactly and needs no network. Otherwise standalone playback
     /// returns the network URL immediately and warms disk in the background,
     /// for both standalone and together playback.
     func audioURL(songID: String, remoteURL: URL, waitForCache: Bool) async throws -> URL {
+        guard audioCachingEnabled else { return remoteURL }
         if let cached = cachedAudioURL(songID: songID) { return cached }
         if !waitForCache {
             Task { _ = try? await self.audioURL(songID: songID, remoteURL: remoteURL, waitForCache: true) }
             return remoteURL
         }
-        if let active = activeDownloads[songID] { return try await active.value }
+        if let active = activeDownloads[songID] {
+            return try await audioResult(for: active.task, remoteURL: remoteURL)
+        }
         let songsDirectory = root.appending(path: Category.songs.rawValue, directoryHint: .isDirectory)
         let cachedName = safe(songID)
         let progress = downloadProgressContinuation
@@ -129,8 +148,9 @@ actor CacheStore {
                 progress.yield(.init(songID: songID, receivedBytes: received, expectedBytes: expected))
             }
             let temporary = downloaded.url
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            try Task.checkCancellation()
             guard (200..<300).contains(downloaded.statusCode) else {
-                try? FileManager.default.removeItem(at: temporary)
                 throw APIError.invalidResponse(downloaded.statusCode)
             }
             let fileExtension = preferredAudioFileExtension(
@@ -149,19 +169,26 @@ actor CacheStore {
             try FileManager.default.moveItem(at: temporary, to: destination)
             return destination
         }
-        activeDownloads[songID] = task
-        do {
-            let url = try await task.value
-            activeDownloads[songID] = nil
-            return url
-        } catch {
-            activeDownloads[songID] = nil
+        let id = UUID()
+        activeDownloads[songID] = .init(id: id, task: task)
+        defer {
+            if activeDownloads[songID]?.id == id { activeDownloads[songID] = nil }
+        }
+        return try await audioResult(for: task, remoteURL: remoteURL)
+    }
+
+    private func audioResult(for task: Task<URL, Error>, remoteURL: URL) async throws -> URL {
+        do { return try await task.value }
+        catch {
+            try Task.checkCancellation()
+            if task.isCancelled { return remoteURL }
             throw error
         }
     }
 
     func cachedAudioURL(songID: String) -> URL? {
-        cachedAudioFiles(songID: songID).first
+        guard audioCachingEnabled else { return nil }
+        return cachedAudioFiles(songID: songID).first
     }
 
     func cachedAudios() -> [CachedAudio] {
@@ -184,7 +211,7 @@ actor CacheStore {
     }
 
     func deleteCachedAudio(songID: String) throws {
-        activeDownloads[songID]?.cancel()
+        activeDownloads[songID]?.task.cancel()
         activeDownloads[songID] = nil
         let metadata = fileURL(.songMetadata, name: safe(songID) + ".json")
         for audio in cachedAudioFiles(songID: songID, includeLegacy: true) {
@@ -235,6 +262,7 @@ actor CacheStore {
     }
 
     func saveSongMetadata(_ song: Song, quality: String) throws {
+        guard audioCachingEnabled else { return }
         try encoder.encode(CachedSongMetadata(song: song, quality: quality, cachedAt: Date()))
             .write(to: fileURL(.songMetadata, name: safe(song.audioKey(quality)) + ".json"), options: .atomic)
     }
@@ -275,8 +303,7 @@ actor CacheStore {
         }
         if category == .songs {
             try clear(.songMetadata)
-            activeDownloads.values.forEach { $0.cancel() }
-            activeDownloads.removeAll()
+            cancelAudioDownloads()
         }
         if category == .covers {
             activeCoverDownloads.values.forEach { $0.cancel() }

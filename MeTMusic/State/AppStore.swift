@@ -61,18 +61,24 @@ final class AppStore: ObservableObject {
     @Published private var isResolvingPlayback = false
 
     var isPlaybackLoading: Bool {
-        isResolvingPlayback || audio.isLoading
+        isResolvingPlayback || cloudFallback != nil || audio.isLoading
     }
+    @Published private(set) var audioCachingEnabled = false
+    @Published private(set) var localLibrarySettings = LocalLibrarySettings()
+    @Published private(set) var localLibraryTrack: LocalLibraryTrack?
     @Published var cacheSizes: [CacheStore.Category: Int64] = [:]
     @Published var toast: String?
 
     let audio = AudioPlayer()
-    let cache = CacheStore()
+    let cache: CacheStore
     let api = APIClient.shared
     lazy var together = ListenTogetherStore(app: self)
     private lazy var nowPlaying = NowPlayingController(store: self)
     private var cancellables = Set<AnyCancellable>()
     private var playbackGeneration = 0
+    private var standalonePlayback: Task<Void, Never>?
+    @Published private var cloudFallback: Task<Void, Never>?
+    private var cacheSettingTask: Task<Void, Never>?
     private var accurateSeekGeneration = 0
     private var activeSeek: Task<Void, Never>?
     private var requestedSeekTargetMs: Int64?
@@ -81,6 +87,9 @@ final class AppStore: ObservableObject {
     private let defaults = UserDefaults.standard
 
     init() {
+        let caching = UserDefaults.standard.bool(forKey: "audio_caching_enabled")
+        cache = CacheStore(audioCachingEnabled: caching)
+        audioCachingEnabled = caching
         restoreSettings()
         restorePlayback()
         bindPlayer()
@@ -404,6 +413,21 @@ final class AppStore: ObservableObject {
         if let currentSong, currentSong.source == platform, !together.isInRoom { startStandalone(currentSong, startPositionMs: position) }
     }
 
+    func setAudioCachingEnabled(_ enabled: Bool) {
+        audioCachingEnabled = enabled
+        defaults.set(enabled, forKey: "audio_caching_enabled")
+        let previous = cacheSettingTask
+        cacheSettingTask = Task { [cache] in
+            await previous?.value
+            await cache.setAudioCachingEnabled(enabled)
+        }
+    }
+
+    func setLocalLibrarySettings(_ settings: LocalLibrarySettings) {
+        localLibrarySettings = settings
+        if let data = try? JSONEncoder().encode(settings) { defaults.set(data, forKey: "local_library_settings") }
+    }
+
     func refreshCacheSizes() async {
         var values: [CacheStore.Category: Int64] = [:]
         for category in CacheStore.Category.allCases { values[category] = await cache.cacheSize(category) }
@@ -484,12 +508,7 @@ final class AppStore: ObservableObject {
     }
 
     private func startStandalone(_ song: Song, startPositionMs: Int64? = nil) {
-        playbackGeneration += 1
-        accurateSeekGeneration += 1
-        activeSeek?.cancel()
-        activeSeek = nil
-        requestedSeekTargetMs = nil
-        seekResumesPlayback = false
+        clearStandaloneStreamingSource()
         let generation = playbackGeneration
         audio.stop()
         lyrics = []
@@ -497,29 +516,34 @@ final class AppStore: ObservableObject {
         ttmlAuthor = nil
         isResolvingPlayback = true
         let quality = self.quality(for: song)
-        Task {
+        let librarySettings = localLibrarySettings
+        standalonePlayback = Task { [self] in
             defer {
                 if generation == playbackGeneration { isResolvingPlayback = false }
             }
             do {
+                let local = await lookupLocalTrack(for: song, quality: quality, settings: librarySettings)
+                try Task.checkCancellation()
                 let playbackURL: URL
-                if let cached = await cache.cachedAudioURL(songID: song.audioKey(quality)) {
-                    playbackURL = cached
+                if let local {
+                    playbackURL = local.url
                 } else {
-                    let remote: URL
-                    if let cached = await cache.remoteURL(songID: song.cacheKey, quality: quality) { remote = cached }
-                    else { remote = try await api.songURL(id: song.id, quality: quality, platform: song.source) }
-                    await cache.setRemoteURL(remote, songID: song.cacheKey, quality: quality)
-                    playbackURL = try await cache.audioURL(
-                        songID: song.audioKey(quality),
-                        remoteURL: remote,
-                        waitForCache: false
-                    )
+                    playbackURL = try await cloudPlaybackURL(for: song, quality: quality)
                 }
                 guard generation == playbackGeneration, currentSong?.cacheKey == song.cacheKey else { return }
                 let start = startPositionMs ?? restoredPosition(for: song)
-                audio.play(url: playbackURL, startPositionMs: start)
-                isResolvingPlayback = false
+                localLibraryTrack = local
+                if local != nil {
+                    audio.play(url: playbackURL, startPositionMs: start) { [weak self] position, shouldPlay in
+                        self?.recoverFromLocalTrack(
+                            song, quality: quality, generation: generation, position: position, shouldPlay: shouldPlay
+                        )
+                    }
+                } else {
+                    audio.play(url: playbackURL, startPositionMs: start)
+                    try? await cache.saveSongMetadata(song, quality: quality)
+                }
+                if generation == playbackGeneration { isResolvingPlayback = false }
                 if let cover = song.bestCoverURL { Task { _ = try? await cache.coverData(remoteURL: cover) } }
                 let ordinary = await loadOrdinaryLyricResult(for: song)
                 guard generation == playbackGeneration else { return }
@@ -527,11 +551,10 @@ final class AppStore: ObservableObject {
                 let ttml = await loadTTMLLyricResult(for: song, fallback: ordinary)
                 guard generation == playbackGeneration else { return }
                 apply(ttml, to: song)
-                try? await cache.saveSongMetadata(song, quality: quality)
                 savePlayback()
                 preloadNext()
             } catch {
-                guard generation == playbackGeneration else { return }
+                guard generation == playbackGeneration, !Task.isCancelled else { return }
                 isResolvingPlayback = false
                 showToast("播放失败：\(error.localizedDescription)")
                 next(auto: true)
@@ -539,15 +562,66 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func playTogether(song: Song, localURL: URL, positionMs: Int64, isPlaying: Bool) async {
-        playbackGeneration += 1
-        let generation = playbackGeneration
+    private func lookupLocalTrack(for song: Song, quality: String, settings: LocalLibrarySettings) async -> LocalLibraryTrack? {
+        guard settings.enabled, let endpoint = settings.endpointURL,
+              let metadata = try? await api.songPlaybackMetadata(
+                id: song.id, quality: quality, platform: song.source, preferLocalQuality: settings.preferLocalQuality
+              ), !Task.isCancelled else { return nil }
+        if let cloudURL = metadata.cloudURL {
+            await cache.setRemoteURL(cloudURL, songID: song.cacheKey, quality: quality)
+        }
+        guard !Task.isCancelled else { return nil }
+        return await LocalLibraryClient.lookup(endpoint: endpoint, body: metadata.requestBody, timeoutMs: settings.timeoutMs)
+    }
+
+    func cloudPlaybackURL(for song: Song, quality: String) async throws -> URL {
+        await cacheSettingTask?.value
+        try Task.checkCancellation()
+        if let cached = await cache.cachedAudioURL(songID: song.audioKey(quality)) { return cached }
+        let remote: URL
+        if let cached = await cache.remoteURL(songID: song.cacheKey, quality: quality) {
+            remote = cached
+        } else {
+            remote = try await api.songURL(id: song.id, quality: quality, platform: song.source)
+            await cache.setRemoteURL(remote, songID: song.cacheKey, quality: quality)
+        }
+        try Task.checkCancellation()
+        return try await cache.audioURL(songID: song.audioKey(quality), remoteURL: remote, waitForCache: false)
+    }
+
+    private func recoverFromLocalTrack(_ song: Song, quality: String, generation: Int,
+                                       position: Int64, shouldPlay: Bool) {
+        guard generation == playbackGeneration, localLibraryTrack != nil else { return }
+        localLibraryTrack = nil
+        let resumePlayback = activeSeek == nil ? shouldPlay : seekResumesPlayback
+        accurateSeekGeneration += 1
+        activeSeek?.cancel()
+        activeSeek = nil
+        requestedSeekTargetMs = nil
+        seekResumesPlayback = false
+        cloudFallback = Task {
+            defer { if generation == playbackGeneration { cloudFallback = nil } }
+            do {
+                let url = try await cloudPlaybackURL(for: song, quality: quality)
+                guard generation == playbackGeneration else { return }
+                audio.play(url: url, autoPlay: resumePlayback, startPositionMs: position)
+                try? await cache.saveSongMetadata(song, quality: quality)
+            } catch {
+                guard generation == playbackGeneration, !Task.isCancelled else { return }
+                showToast("播放失败：\(error.localizedDescription)")
+                next(auto: true)
+            }
+        }
+    }
+
+    func playTogether(song: Song, url: URL, positionMs: Int64, isPlaying: Bool) async {
         clearStandaloneStreamingSource()
+        let generation = playbackGeneration
         currentSong = song
         lyrics = []
         lyricFormat = .lrc
         ttmlAuthor = nil
-        audio.play(url: localURL, autoPlay: isPlaying, startPositionMs: positionMs)
+        audio.play(url: url, autoPlay: isPlaying, startPositionMs: positionMs)
         let lyricResult = await loadLyricResult(for: song)
         guard generation == playbackGeneration else { return }
         apply(lyricResult, to: song)
@@ -558,12 +632,8 @@ final class AppStore: ObservableObject {
         let soundQuality = quality(for: song)
         Task {
             if let cover = song.bestCoverURL { _ = try? await cache.coverData(remoteURL: cover) }
-            let remote: URL?
-            if let cached = await cache.remoteURL(songID: song.cacheKey, quality: soundQuality) { remote = cached }
-            else { remote = try? await api.songURL(id: song.id, quality: soundQuality, platform: song.source) }
-            if let remote {
-                await cache.setRemoteURL(remote, songID: song.cacheKey, quality: soundQuality)
-                _ = try? await cache.audioURL(songID: song.audioKey(soundQuality), remoteURL: remote, waitForCache: false)
+            if audioCachingEnabled, !(localLibrarySettings.enabled && localLibrarySettings.endpointURL != nil) {
+                _ = try? await cloudPlaybackURL(for: song, quality: soundQuality)
             }
             _ = await loadLyrics(for: song)
         }
@@ -597,6 +667,12 @@ final class AppStore: ObservableObject {
     }
 
     func clearStandaloneStreamingSource() {
+        playbackGeneration += 1
+        standalonePlayback?.cancel()
+        standalonePlayback = nil
+        cloudFallback?.cancel()
+        cloudFallback = nil
+        localLibraryTrack = nil
         isResolvingPlayback = false
         accurateSeekGeneration += 1
         activeSeek?.cancel()
@@ -606,6 +682,12 @@ final class AppStore: ObservableObject {
     }
 
     private func restoreSettings() {
+        if let data = defaults.data(forKey: "local_library_settings"),
+           var settings = try? JSONDecoder().decode(LocalLibrarySettings.self, from: data) {
+            let range = LocalLibrarySettings.timeoutRange
+            settings.timeoutMs = min(max(settings.timeoutMs, range.lowerBound), range.upperBound)
+            localLibrarySettings = settings
+        }
         neteaseQuality = defaults.string(forKey: "netease_sound_quality") ?? "exhigh"
         for platform in MusicPlatform.allCases {
             if let uid = defaults.string(forKey: platform == .qq ? "qq_id" : "netease_id"), !uid.isEmpty { accountIDs[platform] = uid }

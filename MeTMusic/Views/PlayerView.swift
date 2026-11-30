@@ -263,11 +263,12 @@ struct PlayerView: View {
                 Text(song.name).font(.system(size: 20, weight: .bold)).lineLimit(1)
                 Text(song.artistText).font(.system(size: 15))
                     .foregroundStyle(.white.opacity(0.7)).lineLimit(1)
+                localLibraryLabel
             }
         }
         .multilineTextAlignment(.center)
         .frame(maxWidth: .infinity)
-        .frame(height: 48)
+        .frame(height: store.localLibraryTrack == nil ? 48 : 64)
     }
 
     @ViewBuilder
@@ -416,11 +417,19 @@ struct PlayerView: View {
                     Text(song.name).font(.system(size: 18, weight: .bold)).lineLimit(1)
                     Text(song.artistText).font(.system(size: 14))
                         .foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                    localLibraryLabel
                 }
             }
             Spacer(minLength: 0)
         }
         .frame(height: 56)
+    }
+
+    @ViewBuilder
+    private var localLibraryLabel: some View {
+        if let track = store.localLibraryTrack {
+            Text(track.displayLabel).font(.caption).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
+        }
     }
 
     private var lyricsPlaybackBar: some View {

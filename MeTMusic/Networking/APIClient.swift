@@ -43,6 +43,36 @@ struct APIClient: Sendable {
         guard let raw = response.data.first?.url, let url = RemoteAssetURL.make(raw) else { throw APIError.missingSongURL }
         return url
     }
+    func songPlaybackMetadata(id: String, quality: String, platform: MusicPlatform,
+                              preferLocalQuality: Bool) async throws -> SongPlaybackMetadata {
+        let timestamp = Int64(Date.now.timeIntervalSince1970 * 1_000)
+        var query = [
+            "platform": platform.rawValue,
+            "id": id,
+            "level": quality,
+            "audio_api": "2",
+            "timestamp": String(timestamp),
+        ]
+        if platform == .qq { query["codecs"] = "mp3,aac,flac" }
+        let data = try await getData(base.appending(path: "song/url/v1"), query: query)
+        guard let response = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let code = response["code"] as? Int, code == 200,
+              let tracks = response["data"] as? [[String: Any]] else {
+            throw APIError.missingSongURL
+        }
+        var body: [String: Any] = query
+        if platform == .netease, let numericID = Int64(id) { body["id"] = numericID }
+        body["audio_api"] = 2
+        body["timestamp"] = timestamp
+        body["data"] = tracks
+        body["code"] = code
+        body["prefer_local_quality"] = preferLocalQuality
+        return .init(
+            cloudURL: RemoteAssetURL.make(tracks.first?["url"] as? String),
+            requestBody: try JSONSerialization.data(withJSONObject: body)
+        )
+    }
+
     func lyric(id: String, platform: MusicPlatform = .qq) async throws -> LyricResponse {
         try await get(base.appending(path: "lyric/new"), query: ["platform": platform.rawValue, "id": id])
     }
@@ -65,12 +95,17 @@ struct APIClient: Sendable {
     private func nonce() -> String { String(Int.random(in: 0...99_999_999)) }
 
     private func get<Response: Decodable>(_ url: URL, query: [String: String]) async throws -> Response {
+        let data = try await getData(url, query: query)
+        return try decoder.decode(Response.self, from: data)
+    }
+
+    private func getData(_ url: URL, query: [String: String]) async throws -> Data {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw APIError.invalidURL }
         components.queryItems = query.map(URLQueryItem.init)
         guard let finalURL = components.url else { throw APIError.invalidURL }
         let (data, response) = try await URLSession.shared.data(from: finalURL)
         try validate(response)
-        return try decoder.decode(Response.self, from: data)
+        return data
     }
 
     private func post<Response: Decodable, Body: Encodable>(_ url: URL, body: Body?) async throws -> Response {

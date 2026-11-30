@@ -196,15 +196,7 @@ final class ListenTogetherStore: ObservableObject {
         app.lyrics = []
         Task {
             do {
-                let local: URL
-                if let cached = await app.cache.cachedAudioURL(songID: song.audioKey(quality)) { local = cached }
-                else {
-                    let remote: URL
-                    if let cached = await app.cache.remoteURL(songID: song.cacheKey, quality: quality) { remote = cached }
-                    else { remote = try await app.api.songURL(id: song.id, quality: quality, platform: song.source) }
-                    await app.cache.setRemoteURL(remote, songID: song.cacheKey, quality: quality)
-                    local = try await app.cache.audioURL(songID: song.audioKey(quality), remoteURL: remote, waitForCache: false)
-                }
+                let url = try await app.cloudPlaybackURL(for: song, quality: quality)
                 guard request == generation, isInRoom,
                       let latest = room,
                       latest.playlist.indices.contains(latest.currentSongIndex),
@@ -212,7 +204,7 @@ final class ListenTogetherStore: ObservableObject {
                 // Recompute after URL resolution so this client starts at the latest room position.
                 let position = roomPositionMs(latest, stateServerTime: lastRoomStateServerMs)
                 roomSongID = song.cacheKey
-                await app.playTogether(song: song, localURL: local, positionMs: position, isPlaying: latest.isPlaying)
+                await app.playTogether(song: song, url: url, positionMs: position, isPlaying: latest.isPlaying)
                 try? await app.cache.saveSongMetadata(song, quality: quality)
             } catch { errorMessage = "同步歌曲失败：\(error.localizedDescription)" }
             if request == generation { loadingSongID = nil }
