@@ -36,7 +36,7 @@ struct SettingsView: View {
 
   private let qualities = [
     "web": "标准", "hq": "高品质", "sq": "无损", "rs": "Hi-Res",
-    "dts": "DTS", "q360v1": "360 Reality Audio", "q360v2": "360 高品质", "qai": "臻品母带",
+    "dts": "DTS", "q360v1": "臻品全景声", "q360v2": "臻品全景声 5.1", "qai": "臻品母带",
   ]
 
   var body: some View {

@@ -71,23 +71,25 @@ struct CachedAudioView: View {
     }
 
     private func qualityName(_ quality: String) -> String {
-        switch quality {
+        switch quality.lowercased() {
         case "web": "普通 WEB"
         case "hq": "极高 HQ"
         case "sq": "无损 SQ"
         case "rs": "Hi-Res"
         case "dts": "杜比 5.1"
-        case "q360v1": "全景声 V1"
-        case "q360v2": "全景声 V2"
+        case "q360v1": "臻品全景声"
+        case "q360v2": "全景声 5.1"
+        case "q360v3": "全景声 7.1.4"
+        case "q360v4": "臻品全景声 4.0"
         case "qai": "臻品母带"
         default: "未知"
         }
     }
 
     private func qualityColor(_ quality: String) -> Color {
-        switch quality {
+        switch quality.lowercased() {
         case "qai": .purple
-        case "q360v1", "q360v2": .cyan
+        case "q360v1", "q360v2", "q360v3", "q360v4": .cyan
         case "dts": .orange
         case "rs": .yellow
         case "sq": .pink
